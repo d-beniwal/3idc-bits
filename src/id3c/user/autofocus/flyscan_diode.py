@@ -78,12 +78,15 @@ class FlyAxis:
     ``device`` is an ``EpicsMotor`` or its registry name (e.g.
     ``"sample_stage.xprime"``).  ``end < start`` flies in the negative direction.
     ``name`` defaults to ``device.name`` and must be unique among the axes of one fly.
+    ``backlash`` is the motor record's backlash distance (``BDST``, signed); default
+    None reads it from the motor (``<record>.BDST``), so set it only to override.
     """
 
     device: Any
     start: float
     end: float
     name: Optional[str] = None
+    backlash: Optional[float] = None
 
     def __post_init__(self):
         """Resolve a registry name and check the device looks like a motor."""
@@ -109,7 +112,24 @@ class AxisGeometry:
     velocity: float  # always positive
     accl: float  # seconds to reach velocity
     p_initial: float  # run-up position, before ``start``
-    p_final: float  # run-out position, after ``end``
+    p_final: float  # run-out position, after ``end`` (the fly move's target)
+    backlash: float = 0.0  # motor record BDST (signed), already allowed for
+
+    @property
+    def extremes(self):
+        """Farthest points the axis may reach before / after the span.
+
+        A motor record with ``BDST != 0`` overshoots a target by ``|BDST|`` when it
+        approaches against the backlash direction, then comes back slowly.  The taxi
+        to ``p_initial`` may approach either way, so allow it there; past ``p_final``
+        it happens only when the scan runs against the backlash direction.
+        """
+        b = abs(self.backlash)
+        over = b if self.direction * self.backlash < 0 else 0.0
+        return (
+            self.p_initial - self.direction * b,
+            self.p_final + self.direction * over,
+        )
 
     @property
     def window(self):
@@ -122,13 +142,18 @@ class AxisGeometry:
         return abs(self.p_final - self.p_initial) / self.velocity + 2 * self.accl
 
 
-def _compute_axis_geometry(axis, duration, accl, taxi_allowance=0.0):
+def _compute_axis_geometry(axis, duration, accl, taxi_allowance=0.0, backlash=0.0):
     """Velocity and run-up/run-out positions for ``axis`` to cross start->end in
     ``duration``.
 
     ``velocity = |end - start| / duration``.  Reaching it takes ``0.5 * velocity *
     accl`` of distance; the axis is parked that far (plus ``taxi_allowance``) before
     ``start`` and runs out the same distance beyond ``end``.
+
+    ``backlash`` is the motor record's ``BDST``.  When the scan runs in the backlash
+    direction, the record stops ``|BDST|`` short of the target and covers the rest
+    in a separate move at the backlash speed (``BVEL``, usually far faster), so the
+    run-out is extended by ``|BDST|`` to keep that slow-down and jump past ``end``.
     """
     if duration <= 0:
         raise ValueError(f"duration={duration:g} must be positive")
@@ -141,6 +166,7 @@ def _compute_axis_geometry(axis, duration, accl, taxi_allowance=0.0):
     direction = 1 if axis.end > axis.start else -1
     velocity = abs(axis.end - axis.start) / duration
     margin = 0.5 * velocity * accl + taxi_allowance
+    extra = abs(backlash) if direction * backlash > 0 else 0.0
     return AxisGeometry(
         start=axis.start,
         end=axis.end,
@@ -148,8 +174,27 @@ def _compute_axis_geometry(axis, duration, accl, taxi_allowance=0.0):
         velocity=velocity,
         accl=float(accl),
         p_initial=axis.start - direction * margin,
-        p_final=axis.end + direction * margin,
+        p_final=axis.end + direction * (margin + extra),
+        backlash=float(backlash),
     )
+
+
+def _backlash_signal(device):
+    """Read-only ``BDST`` signal of an EPICS motor record, or None.
+
+    ``ophyd.EpicsMotor`` has no backlash component, so one is made from the record
+    name (``user_readback.pvname`` minus ``.RBV``).  A device with its own ``bdst``
+    signal (e.g. a simulator) uses that.  Only ever read, never written.
+    """
+    sig = getattr(device, "bdst", None)
+    if sig is not None:
+        return sig
+    pvname = getattr(getattr(device, "user_readback", None), "pvname", None)
+    if not isinstance(pvname, str) or not pvname.endswith(".RBV"):
+        return None
+    from ophyd import EpicsSignalRO
+
+    return EpicsSignalRO(pvname[: -len(".RBV")] + ".BDST", name=f"{device.name}_bdst")
 
 
 def _check_axis_limits(axis, geom):
@@ -162,11 +207,12 @@ def _check_axis_limits(axis, geom):
     limits = getattr(axis.device, "limits", None)
     if limits is not None and tuple(limits) != (0, 0):
         low, high = limits
-        for label, p in (("run-up", geom.p_initial), ("run-out", geom.p_final)):
+        for label, p in zip(("run-up", "run-out"), geom.extremes, strict=True):
             if not low <= p <= high:
                 raise ValueError(
-                    f"axis {axis.name!r}: {label} position {p:g} is outside limits"
-                    f" [{low:g}, {high:g}]; shrink the range or taxi_allowance."
+                    f"axis {axis.name!r}: {label} position {p:g} (including backlash"
+                    f" {geom.backlash:g}) is outside limits [{low:g}, {high:g}];"
+                    " shrink the range or taxi_allowance."
                 )
     vlimits = getattr(axis.device.velocity, "limits", None)
     vmax = vlimits[1] if vlimits else None
@@ -209,6 +255,8 @@ def diode_fly(
         Counting time per point (the scaler preset time).
     taxi_allowance : float
         Extra run-up/run-out distance (axis units) beyond the acceleration distance.
+        Motor backlash (``BDST``) is read from each motor and allowed for on top of
+        this (see ``FlyAxis.backlash``); nothing on the motor is changed.
     scaler : ophyd ``ScalerCH`` or its registry name
         The scaler triggered for every point.  Default ``"scaler_c"``
         (``3ids:scaler1``, the EPICS scan's ``PV-Counts`` scaler).  Needs
@@ -264,11 +312,35 @@ def diode_fly(
     # Fail early, before the scaler or any axis is touched, on ranges that are out of
     # limits whatever the overhead: the best case (infinite duration, zero velocity)
     # needs only taxi_allowance of run-up.  The full check follows the measurement.
-    accls = []
+    accls, backlashes = [], []
     for ax in axes:
         accls.append((yield from bps.rd(ax.device.acceleration)))
+        if ax.backlash is not None:
+            bdst = float(ax.backlash)
+        elif (sig := _backlash_signal(ax.device)) is not None:
+            bdst = float((yield from bps.rd(sig)))
+        else:
+            bdst = 0.0
+            logger.warning(
+                "diode_fly: cannot read BDST of %s; assuming no backlash (pass"
+                " FlyAxis(..., backlash=...) if it has one)",
+                ax.name,
+            )
+        backlashes.append(bdst)
+        if bdst:
+            logger.info(
+                "diode_fly: %s BDST %g: %s",
+                ax.name,
+                bdst,
+                "run-out extended past the backlash move"
+                if (ax.end - ax.start) * bdst > 0
+                else "overshoots the run-out, then returns",
+            )
         _check_axis_limits(
-            ax, _compute_axis_geometry(ax, float("inf"), accls[-1], taxi_allowance)
+            ax,
+            _compute_axis_geometry(
+                ax, float("inf"), accls[-1], taxi_allowance, backlashes[-1]
+            ),
         )
 
     diode_sig = find_device(diode) if diode is not None else scaler.channels.chan03.s
@@ -340,8 +412,8 @@ def diode_fly(
             )
         duration = n_points * (t_count + overhead)
         geoms = []
-        for ax, accl in zip(axes, accls, strict=True):
-            g = _compute_axis_geometry(ax, duration, accl, taxi_allowance)
+        for ax, accl, bdst in zip(axes, accls, backlashes, strict=True):
+            g = _compute_axis_geometry(ax, duration, accl, taxi_allowance, bdst)
             _check_axis_limits(ax, g)
             geoms.append(g)
         timeout = max(g.travel_time for g in geoms) + 30.0

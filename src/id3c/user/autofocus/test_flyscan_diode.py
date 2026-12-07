@@ -26,6 +26,7 @@ import time
 
 from ._registry import find_device
 from .flyscan_diode import FlyAxis
+from .flyscan_diode import _backlash_signal
 from .flyscan_diode import run_diode_flyscan
 
 __all__ = ["check_flyscan"]
@@ -133,6 +134,9 @@ def check_flyscan(
     how = "same count as diode" if same else "read only, not triggered"
     print(f"ion chamber : {ic_sig.name} ({_pv(ic_sig)}), {how}")
     print(f"velocity    : {before['velocity']:g} before the scan")
+    bsig = _backlash_signal(motor)
+    bdst = _get(bsig) if bsig is not None else "unknown (not an EPICS motor)"
+    print(f"backlash    : BDST {bdst} (run-out extended / overshoot allowed for)")
     print("-" * 72)
 
     handler = _PlanLog()

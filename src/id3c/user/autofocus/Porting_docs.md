@@ -150,6 +150,13 @@ How it works:
    call returns when the count ends, `t_count` s later), read position, then read the diode
    and ion-chamber channels (the ion chamber on another scaler is read as-is, never
    triggered). The point's position is the mean of the two readbacks.
+   **Backlash:** a motor record with `BDST != 0` stops `|BDST|` short of a target and
+   covers the rest in a separate fast move at `BVEL`. On the first two beamline runs
+   (`3idxps1:m4`, `BDST` ~0.1) that leg landed inside the span: the motor jumped over the
+   last third, giving 11-13 of 21 points. The plan reads `BDST` (read-only, `<record>.BDST`)
+   and extends the run-out by `|BDST|` when scanning in the backlash direction; scanning
+   against it, the motor overshoots the run-out at scan speed and comes back, so only the
+   limit check includes it. Override per axis with `FlyAxis(..., backlash=...)`.
 5. Points whose position is outside `[start, end]` (run-up/run-out) are dropped. Settings are
    restored at the end, also after an abort.
 
@@ -290,8 +297,8 @@ Both plans are unverified on hardware. Things to confirm:
   compensation) is stable from scan to scan.
 - The diode is on `3ids:scaler1.S3` and the flux on `3ida:scaler1.S2` (check `.NM3` / `.NM2`
   and the autofocus `.beamline-controller.json`), and `3ida:scaler1` is auto-counting so `.S2` is fresh.
-- `channels.chan<N>.s` reads are fresh (not monitored), and motor backlash (`BDST`) is small
-  versus the run-up distance.
+- `channels.chan<N>.s` reads are fresh (not monitored).
+- Motor backlash: the plan logs `BDST` per axis (`caget <motor>.BDST .BVEL` to compare).
 - Microscope enum strings the plan sets (`"Single"`/`"Multiple"`, `"Enable"`, `"Yes"`) and the
   `pixel_format` values; that explicit TIFF `WriteFile` put completion waits for
   writing/closing; that restored settings reproduce the saved readbacks (paths may
