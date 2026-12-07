@@ -146,8 +146,13 @@ class AxisGeometry:
 
     @property
     def travel_time(self):
-        """Time to go ``p_initial -> p_final`` (used for a generous timeout)."""
-        return abs(self.p_final - self.p_initial) / self.velocity + 2 * self.accl
+        """Time to go ``p_initial -> p_final`` (used for a generous timeout).
+
+        Includes a possible backlash overshoot past ``p_final``, made at the scan
+        velocity, and its return.
+        """
+        travel = abs(self.p_final - self.p_initial) + 2 * abs(self.backlash)
+        return travel / self.velocity + 2 * self.accl
 
 
 def _compute_axis_geometry(
@@ -191,31 +196,61 @@ def _compute_axis_geometry(
     )
 
 
-_BDST_SIGNALS = {}  # PV name -> EpicsSignalRO, made once and reused (stays connected)
+_FIELD_SIGNALS = {}  # PV name -> EpicsSignalRO, made once and reused (stays connected)
 _CONNECT_TIMEOUT = 5.0
 
 
-def _backlash_signal(device):
-    """Read-only ``BDST`` signal of an EPICS motor record, or None.
+def _record_field_signal(device, field):
+    """Read-only signal for motor-record ``field`` (e.g. ``"BDST"``), or None.
 
-    ``ophyd.EpicsMotor`` has no backlash component, so one is made from the record
+    ``ophyd.EpicsMotor`` has no component for it, so one is made from the record
     name (``user_readback.pvname`` minus ``.RBV``) and cached per PV.  A device with
-    its own ``bdst`` signal (e.g. a simulator) uses that.  Only ever read, never
-    written.  Call :func:`_ensure_connected` before reading it.
+    its own signal of that name in lower case (e.g. a simulator's ``bdst``) uses
+    that.  Only ever read, never written.  Call :func:`_ensure_connected` (or
+    ``wait_for_connection``) before reading it.
     """
-    sig = getattr(device, "bdst", None)
+    sig = getattr(device, field.lower(), None)
     if sig is not None:
         return sig
     pvname = getattr(getattr(device, "user_readback", None), "pvname", None)
     if not isinstance(pvname, str) or not pvname.endswith(".RBV"):
         return None
-    pv = pvname[: -len(".RBV")] + ".BDST"
-    sig = _BDST_SIGNALS.get(pv)
+    pv = f"{pvname[: -len('.RBV')]}.{field}"
+    sig = _FIELD_SIGNALS.get(pv)
     if sig is None:
         from ophyd import EpicsSignalRO
 
-        sig = _BDST_SIGNALS[pv] = EpicsSignalRO(pv, name=f"{device.name}_bdst")
+        name = f"{device.name}_{field.lower()}"
+        sig = _FIELD_SIGNALS[pv] = EpicsSignalRO(pv, name=name)
     return sig
+
+
+def _backlash_signal(device):
+    """Read-only ``BDST`` (backlash distance) signal of a motor record, or None."""
+    return _record_field_signal(device, "BDST")
+
+
+def _base_speed_signal(device):
+    """Read-only ``VBAS`` (base speed) signal of a motor record, or None."""
+    return _record_field_signal(device, "VBAS")
+
+
+def _read_base_speed(device, axis_name):
+    """``VBAS`` of the axis, or 0.0 if it cannot be read (best effort).
+
+    The motor record raises any ``VELO`` below ``VBAS`` to ``VBAS``, so a scan
+    slower than that would silently fly too fast.
+    """
+    sig = _base_speed_signal(device)
+    if sig is None:
+        return 0.0
+    try:
+        if not getattr(sig, "connected", True):
+            sig.wait_for_connection(timeout=_CONNECT_TIMEOUT)
+        return float((yield from bps.rd(sig)))
+    except Exception as exc:  # not essential: the velocity put still checks itself
+        logger.debug("diode_fly: cannot read VBAS of %s (%s)", axis_name, exc)
+        return 0.0
 
 
 def _ensure_connected(sig, axis_name):
@@ -254,12 +289,13 @@ def _user_backlash(device, bdst):
     return -bdst if direction in (1, "Neg") else bdst
 
 
-def _check_axis_limits(axis, geom):
+def _check_axis_limits(axis, geom, vbas=0.0):
     """Raise ValueError if the run-up/run-out range or the velocity is unreachable.
 
     Soft limits come from ``device.limits`` ((0, 0) means "no limits", as in the motor
     record); the velocity ceiling from ``device.velocity.limits`` (the PV's control
-    limits) when the signal provides them.
+    limits) when the signal provides them; the floor from ``vbas`` (the record's
+    base speed) when given.
     """
     limits = getattr(axis.device, "limits", None)
     if limits is not None and tuple(limits) != (0, 0):
@@ -277,6 +313,12 @@ def _check_axis_limits(axis, geom):
         raise ValueError(
             f"axis {axis.name!r}: scan velocity {geom.velocity:g} exceeds"
             f" VMAX {vmax:g}; use fewer points per span or a longer t_count."
+        )
+    if vbas and 0 < geom.velocity < vbas:
+        raise ValueError(
+            f"axis {axis.name!r}: scan velocity {geom.velocity:g} is below the motor's"
+            f" base speed VBAS {vbas:g} (the record would run at VBAS); use fewer"
+            " points, a shorter t_count or a wider range."
         )
 
 
@@ -379,6 +421,9 @@ def diode_fly(
             "axes must be FlyAxis objects, e.g. FlyAxis('sample_stage.xprime', 0, 1)"
         )
     scaler = find_device(scaler)
+    if int(n_points) != n_points:
+        raise ValueError(f"n_points={n_points} must be a whole number")
+    n_points = int(n_points)  # e.g. 21.0 from a configuration file
     if n_points < 1:
         raise ValueError(f"n_points={n_points} must be >= 1")
     if t_count <= 0:
@@ -398,9 +443,10 @@ def diode_fly(
     # Fail early, before the scaler or any axis is touched, on ranges that are out of
     # limits whatever the overhead: the best case (infinite duration, zero velocity)
     # needs only taxi_allowance of run-up.  The full check follows the measurement.
-    accls, backlashes = [], []
+    accls, backlashes, base_speeds = [], [], []
     for ax in axes:
         accls.append((yield from bps.rd(ax.device.acceleration)))
+        base_speeds.append((yield from _read_base_speed(ax.device, ax.name)))
         if ax.backlash is not None:
             bdst = float(ax.backlash)
         elif (sig := _backlash_signal(ax.device)) is not None:
@@ -504,13 +550,15 @@ def diode_fly(
         gated = mode == "gated"
         duration = n_points * cycle * ((1 + gate_margin) if gated else 1)
         geoms = []
-        for ax, accl, bdst in zip(axes, accls, backlashes, strict=True):
+        for ax, accl, bdst, vbas in zip(
+            axes, accls, backlashes, base_speeds, strict=True
+        ):
             v = abs(ax.end - ax.start) / duration
             late_room = 2 * cycle * v if gated else 0.0  # two late cycles of travel
             g = _compute_axis_geometry(
                 ax, duration, accl, taxi_allowance, bdst, late_room
             )
-            _check_axis_limits(ax, g)
+            _check_axis_limits(ax, g, vbas)
             geoms.append(g)
         timeout = max(g.travel_time for g in geoms) + 30.0
         windows = [g.window for g in geoms]

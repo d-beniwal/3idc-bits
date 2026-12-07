@@ -144,8 +144,10 @@ How it works:
    `overhead = mean cycle - t_count`, logged at DEBUG as `diode_fly: measured overhead ...`.
 3. It computes the scan velocity, `step / ((t_count + overhead) * (1 + gate_margin))` with
    `step = |end - start| / n_points` (gated, the default; free mode drops the margin), and the
-   run-up/run-out positions (gated mode adds two cycles of run-out for late points), and checks soft limits and the velocity ceiling (where the PV
-   exposes one). The axes taxi to the run-up position, the scan velocity is set, and the
+   run-up/run-out positions (gated mode adds two cycles of run-out for late points), and checks soft limits, the velocity ceiling (where the PV
+   exposes one) and the floor: the motor record raises any `VELO` below `VBAS` to `VBAS`,
+   so a scan slower than the base speed is refused before anything moves (`VBAS` is read
+   read-only from the record; skipped if it cannot be read). The axes taxi to the run-up position, the scan velocity is set, and the
    axes start toward the run-out position.
 4. **Gated (default):** the span is cut into `n_points` cells; for point `k` the plan polls
    the first axis' readback until it crosses the gate that centres the count in cell `k`,
