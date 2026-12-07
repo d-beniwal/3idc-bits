@@ -57,12 +57,22 @@ def _command(signal, value, timeout):
     yield from bps.abs_set(_PutComplete(signal), value, timeout=timeout, wait=True)
 
 
+def _as_pv_name(x) -> str:
+    if isinstance(x, str):                return x
+    if isinstance(x, (bytes, bytearray)): return x.split(b"\x00", 1)[0].decode().strip()
+    x = np.asarray(x)
+    if x.dtype.kind in "ui": return bytes(x.astype(np.uint8)).split(b"\x00", 1)[0].decode().strip()
+    if x.size == 1:          return _as_pv_name(x.item())
+    raise TypeError(f"Can't interpret {x!r} as a PV name")
+
 def _read_pva_frame(pv_name, timeout):
     """Copy pixels and identity from one NTNDArray, never from separate gets."""
     import pvapy as pva
     from pvapy.utility.adImageUtility import AdImageUtility as adu
 
-    channel = pva.Channel(pv_name)
+    name = _as_pv_name(pv_name)
+    channel = pva.Channel(name, pva.PVA)
+
     channel.setTimeout(timeout)
     array = channel.get("")
     uid, image, *_ = adu.reshapeNtNdArray(array)
