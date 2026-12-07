@@ -1,19 +1,23 @@
-"""``diode_fly``: fly axes while counting the diode and ion chamber on a scaler.
+"""``diode_fly``: fly axes while counting a diode on a scaler, normalized by an IC.
 
 ``diode_fly`` is an ordinary Bluesky plan.  Its return value (what ``yield from``
 gives you) is ``(diode_values, ic_values, motor_values)``, three lists of equal
 length where entry ``i`` belongs to the same point:
 
-* ``diode_values`` -- diode scaler channel (3-ID-A ``scaler1.S3``, channel 3)
-* ``ic_values``    -- ion-chamber channel (``scaler1.S2``, channel 2), which normalizes
-  the diode
+* ``diode_values`` -- diode, counted on the triggered scaler (default
+  ``3ids:scaler1.S3``, ``scaler_c`` channel 3)
+* ``ic_values``    -- ion chamber, which normalizes the diode (default
+  ``3ida:scaler1.S2``, ``scaler_b`` channel 2, read but not triggered)
 * ``motor_values`` -- axis position of the point: a float for one axis, a tuple of
   floats (one per axis, in ``axes`` order) for several
 
-A point is one scaler count of ``t_count`` seconds; both channels come from the same
-count.  Its position is the mean of the axis readback just before and just after the
-count, i.e. the position at the middle of the count.  Points outside every axis'
-``[start, end]`` (run-up / run-out) are dropped.
+A point is one scaler count of ``t_count`` seconds.  The PVs match the autofocus
+program's EPICS scan code (``PV-Counts`` / ``Flux-PV-Name``).  The ion chamber sits on
+another scaler, so it is read as-is at each point, never triggered (other users of the
+3-ID-A scaler are left alone); pass an ``ion_chamber`` channel of the triggered scaler
+to get both from the same count instead.  The point's position is the mean of the
+axis readback just before and just after the count, i.e. the middle of the count.
+Points outside every axis' ``[start, end]`` (run-up / run-out) are dropped.
 
 No Bluesky *run* is opened (no ``open_run``), so the RunEngine emits no documents:
 nothing reaches Tiled/databroker, the NeXus writer or any other subscriber, and no
@@ -23,8 +27,9 @@ direct
 ``.get()``/``.put()`` (only cached metadata such as ``limits`` is read directly).
 
 Devices are looked up by name in the instrument registry (``oregistry``, as in the other
-``id3c.user`` plans), or passed as objects.  Defaults: scaler ``"scaler_b"``
-(``3ida:scaler1``), motors by registry name such as ``"sample_stage.xprime"``.
+``id3c.user`` plans), or passed as objects.  Defaults: scaler ``"scaler_c"``
+(``3ids:scaler1``), ion chamber ``"scaler_b.channels.chan02.s"``, motors by
+registry name such as ``"sample_stage.xprime"``.
 
 Run it through the RunEngine like any other plan -- ``RE(diode_fly(...))`` -- but note
 that ``RE(...)`` returns only run uids (there is no run here), so to *get the lists* use
@@ -182,14 +187,14 @@ def diode_fly(
     n_points: int,
     t_count: float,
     taxi_allowance: float = 0.0,
-    scaler="scaler_b",
+    scaler="scaler_c",
     diode=None,
-    ion_chamber=None,
+    ion_chamber="scaler_b.channels.chan02.s",
     return_to_start: bool = False,
     overhead: Optional[float] = None,
     overhead_trials: int = 3,
 ):
-    """Fly ``axes`` while counting the diode and ion chamber on ``scaler``.
+    """Fly ``axes`` while counting the diode on ``scaler``, reading the ion chamber.
 
     Parameters
     ----------
@@ -205,14 +210,17 @@ def diode_fly(
     taxi_allowance : float
         Extra run-up/run-out distance (axis units) beyond the acceleration distance.
     scaler : ophyd ``ScalerCH`` or its registry name
-        Default ``"scaler_b"`` (``3ida:scaler1``).  Needs ``trigger()``,
-        ``preset_time``, ``count_mode``, ``channels.chan<N>.s``.
-    diode, ion_chamber : readable signal, optional
-        Which scaler channels to record, passed as devices like the detectors/motors of
-        ``bluesky.plans``, e.g. ``scaler.channels.chan04.s``.  They must be channels of
-        ``scaler`` (it is what is triggered).  Defaults: ``scaler.channels.chan03.s``
-        (diode, ``3ida:scaler1.S3``) and ``scaler.channels.chan02.s`` (ion chamber,
-        ``3ida:scaler1.S2``).
+        The scaler triggered for every point.  Default ``"scaler_c"``
+        (``3ids:scaler1``, the EPICS scan's ``PV-Counts`` scaler).  Needs
+        ``trigger()``, ``preset_time``, ``count_mode``, ``channels.chan<N>.s``.
+    diode : readable signal or registry name, optional
+        Diode channel; must belong to ``scaler`` (only the triggered scaler updates
+        it).  Default ``scaler.channels.chan03.s`` (``3ids:scaler1.S3``).
+    ion_chamber : readable signal or registry name
+        Flux channel.  Default ``"scaler_b.channels.chan02.s"`` (``3ida:scaler1.S2``,
+        the EPICS ``Flux-PV-Name``).  On ``scaler`` it comes from the same count as
+        the diode; on any other device it is read as-is once per point (its latest
+        value, e.g. from that scaler's auto-count) and never triggered.
 
     return_to_start : bool
         If True, afterwards move every flown axis back to where it was before the fly
@@ -263,14 +271,24 @@ def diode_fly(
             ax, _compute_axis_geometry(ax, float("inf"), accls[-1], taxi_allowance)
         )
 
-    diode_sig = diode if diode is not None else scaler.channels.chan03.s
-    ic_sig = ion_chamber if ion_chamber is not None else scaler.channels.chan02.s
-    for label, sig in (("diode", diode_sig), ("ion_chamber", ic_sig)):
-        # only the triggered scaler updates its channels
-        if getattr(sig, "root", None) is not scaler:
-            raise ValueError(
-                f"{label} {sig!r} is not a channel of scaler {scaler.name!r}"
-            )
+    diode_sig = find_device(diode) if diode is not None else scaler.channels.chan03.s
+    if ion_chamber is None:
+        raise ValueError(
+            "ion_chamber is required (default 'scaler_b.channels.chan02.s')"
+        )
+    ic_sig = find_device(ion_chamber)
+    # Only the triggered scaler updates its channels.
+    if getattr(diode_sig, "root", None) is not scaler:
+        raise ValueError(
+            f"diode {diode_sig.name!r} is not a channel of scaler {scaler.name!r}"
+        )
+    if getattr(ic_sig, "root", None) is not scaler:
+        logger.info(
+            "diode_fly: ion chamber %s is not on %s; read as-is per point, not counted"
+            " with the diode",
+            ic_sig.name,
+            scaler.name,
+        )
 
     # Settings the fly changes; put back afterwards, even on abort.
     restore = [scaler.preset_time, (yield from bps.rd(scaler.preset_time))]

@@ -31,7 +31,9 @@ from id3c.user.autofocus.microscope_acquire import (
 
 - Devices are looked up **by name in the instrument registry** (like the other `id3c.user`
   plans) or passed as objects. A name used before the startup has run raises a clear error.
-- Defaults: scaler `"scaler_b"` (`3ida:scaler1`), microscope `"pg3_camera"` (`3IDPG3:`, from
+- Defaults: diode on scaler `"scaler_c"` (`3ids:scaler1.S3`), ion chamber
+  `"scaler_b.channels.chan02.s"` (`3ida:scaler1.S2`), the same PVs as the EPICS scan code;
+  microscope `"pg3_camera"` (`3IDPG3:`, from
   `devices_camera.yml`; the registry name keeps "camera").
 - Neither plan opens a Bluesky run: no documents, nothing to Tiled/databroker, no `scan_id`.
   Hardware is still driven through the RunEngine.
@@ -63,7 +65,7 @@ again, normalizing against the ion-chamber flux. The plans cover the two *measur
 |---|---|---|
 | Image of the beam | `GenericCamera.collect_single_shot_image` (raw `epics.PV`, `time.sleep`) | `run_microscope_acquire(RE, exposure_time=...).image` reads the frame from the PVA stream the way he does (float32, nothing saved); add `save_files=True` and a `file_path` to also get a TIFF |
 | Edge / line scan across the beam | scaler `3ids:scaler1` + motors `3idxps1:m4` (H) and `3idc:m42` (V) via PVs | `run_diode_flyscan(RE, [FlyAxis("sample_stage.xprime", a, b)], ...)` for H, `"sample_stage.base_y"` for V |
-| Flux normalization | initial/current `3ida:scaler1.S2` reads | the `ion_chamber` list (`.S2`) comes from the *same count* as every diode point; divide per point |
+| Flux normalization | initial/current `3ida:scaler1.S2` reads | the same PV, read once per point into the `ion_chamber` list (not triggered; see below); divide per point |
 | Move KB mirror axes | KB motor PVs | not covered: the KB motors are not Bluesky devices yet (`kb_mirrors` is a separate device file) |
 
 The autofocus H/V motors are already Bluesky devices here: `3idxps1:m4` is `sample_stage.xprime`
@@ -103,10 +105,12 @@ def alignment_measure():
 
 **Things to settle with the autofocus code owners before wiring this in:**
 
-- **Which scaler.** His scan PVs are `3ids:scaler1.*` (`scaler_c`, counts on `.S3`) and his
-  flux is `3ida:scaler1.S2`. The defaults here are `3ida:scaler1` (`scaler_b`) S3 for the
-  diode and S2 for the ion chamber (from a meeting). Confirm which scaler holds the diode;
-  pass `scaler="scaler_c"` if it is the other one.
+- **Which scaler (settled 2026-12-07).** The defaults now match the autofocus EPICS scan code
+  (`kb/driver/beam_manager.py` INI fallbacks): diode `3ids:scaler1.S3` (`PV-Counts`,
+  `scaler_c`, triggered per point) and flux `3ida:scaler1.S2` (`Flux-PV-Name`, `scaler_b`,
+  only read). The earlier defaults (`3ida:scaler1.S3`, from a meeting) are the likely reason
+  the first beamline run read only background. The autofocus INI file
+  (`.beamline-controller.json`) can override those fallbacks; check it on the beamline.
 - **Image reading.** `microscope_acquire` returns the array his `_get_image_stream_data` has
   right after `_, image, ... = adu.reshapeNtNdArray(PV_stream.get(''))` and
   `copy.deepcopy(image).astype(np.float32)` (the same two lines): float32, shape `(ny, nx)`.
@@ -124,8 +128,9 @@ def alignment_measure():
 `diode_fly(axes, *, n_points, t_count, ...)` flies one or more axes while the scaler counts,
 and returns three equal-length lists (entry `i` is the same point):
 
-- `diode_values`: scaler channel for the diode (default `3ida:scaler1.S3`, `chan03`)
-- `ic_values`: ion-chamber channel (default `.S2`, `chan02`), which normalizes the diode
+- `diode_values`: scaler channel for the diode (default `3ids:scaler1.S3`, `scaler_c` `chan03`)
+- `ic_values`: ion-chamber channel (default `3ida:scaler1.S2`, `scaler_b` `chan02`, read
+  only), which normalizes the diode
 - `motor_values`: position of the point: floats for one axis, tuples for several
 
 How it works:
@@ -143,13 +148,20 @@ How it works:
    axes start toward the run-out position.
 4. While they move, it repeats one point at a time: read position, trigger the scaler (the
    call returns when the count ends, `t_count` s later), read position, then read the diode
-   and ion-chamber channels. The point's position is the mean of the two readbacks.
+   and ion-chamber channels (the ion chamber on another scaler is read as-is, never
+   triggered). The point's position is the mean of the two readbacks.
 5. Points whose position is outside `[start, end]` (run-up/run-out) are dropped. Settings are
    restored at the end, also after an abort.
 
-**Limitation: each point integrates only its own `t_count` window, not the whole step.** The
-scaler sums the diode and ion chamber over exactly the same window, so their ratio is
-consistent. But between two counts there is dead time (trigger round trip, readbacks) during
+**Ion chamber on another scaler.** By default the ion chamber (`3ida:scaler1.S2`) is not on
+the triggered scaler, so `diode_fly` doesn't touch that scaler (others use it): each point
+gets its latest value, from whatever counting `3ida:scaler1` is doing (normally auto-count).
+That matches the EPICS code, which also just reads it. The diode/IC ratio is then not from
+one count window, and a stale value (scaler not counting) normalizes nothing. If an IC
+channel exists on `3ids:scaler1`, pass it (`ion_chamber=oregistry["scaler_c"].channels.chanNN.s`)
+to get both from the same count.
+
+**Limitation: each point integrates only its own `t_count` window, not the whole step.** Between two counts there is dead time (trigger round trip, readbacks) during
 which the motor keeps moving and nothing is counted. Point spacing is
 `velocity * (t_count + overhead)` and each point covers only `velocity * t_count` of it.
 Because the velocity includes the measured overhead, about `n_points` points (typically +-1)
@@ -169,9 +181,9 @@ diode, ic, pos = run_diode_flyscan(
     n_points=50,
     t_count=0.1,
     taxi_allowance=0.05,
-    # scaler="scaler_b",                     # default: 3ida:scaler1
-    # diode=scaler.channels.chan03.s,        # default: 3ida:scaler1.S3
-    # ion_chamber=scaler.channels.chan02.s,  # default: 3ida:scaler1.S2
+    # scaler="scaler_c",                          # default: 3ids:scaler1 (triggered)
+    # diode=scaler.channels.chan03.s,             # default: 3ids:scaler1.S3
+    # ion_chamber="scaler_b.channels.chan02.s",   # default: 3ida:scaler1.S2 (read only)
 )
 ```
 
@@ -182,8 +194,9 @@ diode, ic, pos = run_diode_flyscan(
 | `n_points` | Number of points wanted across the span. With `t_count` and the overhead it sets the speed: the span is crossed in `n_points * (t_count + overhead)` (here, with 0.03 s overhead, 6.5 s, so 1.0 / 6.5 s = 0.15 units/s). Use `len()` of the returned lists, not `n_points`. |
 | `t_count` | Counting time of each point in seconds (the scaler preset time). |
 | `taxi_allowance` | Extra run-up/run-out distance (motor units) beyond the distance needed to reach full speed, so the motor is at constant speed on entering the span. Default 0. |
-| `scaler=` | Scaler that counts, registry name or object; default `"scaler_b"`. |
-| `diode=`, `ion_chamber=` | Channels to record, as signals, e.g. `scaler.channels.chan04.s`. They must be channels of the triggered scaler (checked before anything moves). |
+| `scaler=` | Scaler triggered for every point, registry name or object; default `"scaler_c"` (`3ids:scaler1`). |
+| `diode=` | Diode channel, signal or registry name, e.g. `scaler.channels.chan04.s`; must be a channel of the triggered scaler (checked before anything moves). Default `chan03` (`.S3`). |
+| `ion_chamber=` | Flux channel, signal or registry name; default `"scaler_b.channels.chan02.s"` (`3ida:scaler1.S2`). On the triggered scaler it comes from the same count; anywhere else it is read per point, not triggered. |
 | `overhead=` | Seconds per point outside the count (trigger round trip, reads). Default `None`: measured just before each fly, costing `(overhead_trials + 1) * (t_count + overhead)` s. Give a number (e.g. from an earlier log line) to skip it; `0` = old uncompensated speed (fewer points). |
 | `overhead_trials=` | Timed cycles for the measurement; default 3. |
 | `return_to_start=` | Default `False`: axes stay at their run-out position. If `True`, each flown axis returns to where it was before the fly, also after an abort. |
@@ -275,7 +288,8 @@ Both plans are unverified on hardware. Things to confirm:
   `count_mode = OneShot`, which the plan sets), and the measured per-point overhead (log line;
   first real run, 2026-12-07, implied ~0.3 s at `t_count=0.5`: 13 of 21 points kept, before
   compensation) is stable from scan to scan.
-- `scaler.channels.chan02` / `chan03` are the ion chamber / diode on the scaler you use.
+- The diode is on `3ids:scaler1.S3` and the flux on `3ida:scaler1.S2` (check `.NM3` / `.NM2`
+  and the autofocus `.beamline-controller.json`), and `3ida:scaler1` is auto-counting so `.S2` is fresh.
 - `channels.chan<N>.s` reads are fresh (not monitored), and motor backlash (`BDST`) is small
   versus the run-up distance.
 - Microscope enum strings the plan sets (`"Single"`/`"Multiple"`, `"Enable"`, `"Yes"`) and the
