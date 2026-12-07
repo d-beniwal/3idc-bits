@@ -191,12 +191,17 @@ def _compute_axis_geometry(
     )
 
 
+_BDST_SIGNALS = {}  # PV name -> EpicsSignalRO, made once and reused (stays connected)
+_CONNECT_TIMEOUT = 5.0
+
+
 def _backlash_signal(device):
     """Read-only ``BDST`` signal of an EPICS motor record, or None.
 
     ``ophyd.EpicsMotor`` has no backlash component, so one is made from the record
-    name (``user_readback.pvname`` minus ``.RBV``).  A device with its own ``bdst``
-    signal (e.g. a simulator) uses that.  Only ever read, never written.
+    name (``user_readback.pvname`` minus ``.RBV``) and cached per PV.  A device with
+    its own ``bdst`` signal (e.g. a simulator) uses that.  Only ever read, never
+    written.  Call :func:`_ensure_connected` before reading it.
     """
     sig = getattr(device, "bdst", None)
     if sig is not None:
@@ -204,9 +209,33 @@ def _backlash_signal(device):
     pvname = getattr(getattr(device, "user_readback", None), "pvname", None)
     if not isinstance(pvname, str) or not pvname.endswith(".RBV"):
         return None
-    from ophyd import EpicsSignalRO
+    pv = pvname[: -len(".RBV")] + ".BDST"
+    sig = _BDST_SIGNALS.get(pv)
+    if sig is None:
+        from ophyd import EpicsSignalRO
 
-    return EpicsSignalRO(pvname[: -len(".RBV")] + ".BDST", name=f"{device.name}_bdst")
+        sig = _BDST_SIGNALS[pv] = EpicsSignalRO(pv, name=f"{device.name}_bdst")
+    return sig
+
+
+def _ensure_connected(sig, axis_name):
+    """Wait for a signal made on the fly to connect before it is read.
+
+    ``read()`` raises DisconnectedError at once if ophyd has not yet seen the
+    connection callback, even when the channel itself is up (a new signal object
+    on an already-connected PV): seen on the beamline, 2026-12-07.  Assuming no
+    backlash instead would silently bring the missing-points problem back.
+    """
+    if getattr(sig, "connected", True):
+        return
+    try:
+        sig.wait_for_connection(timeout=_CONNECT_TIMEOUT)
+    except Exception as exc:
+        raise RuntimeError(
+            f"diode_fly: cannot connect to {getattr(sig, 'pvname', sig.name)} for axis"
+            f" {axis_name!r} within {_CONNECT_TIMEOUT:g} s; pass"
+            " FlyAxis(..., backlash=<user-coordinate BDST>) to skip reading it"
+        ) from exc
 
 
 def _user_backlash(device, bdst):
@@ -367,6 +396,7 @@ def diode_fly(
         if ax.backlash is not None:
             bdst = float(ax.backlash)
         elif (sig := _backlash_signal(ax.device)) is not None:
+            _ensure_connected(sig, ax.name)
             raw = float((yield from bps.rd(sig)))
             bdst = yield from _user_backlash(ax.device, raw)
         else:
