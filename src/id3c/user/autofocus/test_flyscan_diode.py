@@ -13,8 +13,9 @@ or from a shell (imports ``id3c.startup`` itself)::
 
 By default it scans ``width`` centred on the axis' current position and returns the
 axis there afterwards.  It prints the PVs used, every recorded point, and a list of
-PASS / WARN / FAIL checks: point count, positions, spacing and coverage, diode signal,
-ion chamber, and that motor/scaler settings were restored.  The returned dict holds
+PASS / WARN / FAIL checks: point count, grid position and late points (gated mode,
+the default), positions, spacing and coverage, diode signal, ion chamber, and that
+motor/scaler settings were restored.  The returned dict holds
 the raw lists and the check results.
 """
 
@@ -75,6 +76,8 @@ def check_flyscan(
     diode=None,
     ion_chamber="scaler_b.channels.chan02.s",
     overhead=None,
+    mode="gated",
+    gate_margin=0.2,
     return_to_start=True,
     plot=False,
 ):
@@ -94,6 +97,10 @@ def check_flyscan(
         Absolute scan limits; override ``width``.
     n_points, t_count, taxi_allowance, scaler, diode, ion_chamber, overhead
         Passed to ``diode_fly`` (see its docstring).  Default 21 points of 0.5 s.
+    mode, gate_margin
+        Passed to ``diode_fly``.  Default ``"gated"`` with margin 0.2: exactly
+        ``n_points`` points, each centred on its cell; the report shows how far each
+        point is from its cell centre and which were taken late.
     return_to_start : bool
         Move the axis back afterwards.  Default True.
     plot : bool
@@ -102,7 +109,8 @@ def check_flyscan(
     Returns
     -------
     dict with ``diode``, ``ic``, ``pos``, ``checks`` (list of (status, text)),
-    ``ok`` (no FAIL) and ``elapsed`` [s].
+    ``ok`` (no FAIL), ``late`` (indices of late points), ``error`` (the exception
+    if the scan raised, else None) and ``elapsed`` [s].
     """
     motor = find_device(axis)
     sc = find_device(scaler)
@@ -114,6 +122,9 @@ def check_flyscan(
         start, end = here - width / 2, here + width / 2
     span = abs(end - start)
     step = span / n_points  # nominal spacing if the points fill the span evenly
+    sign = 1 if end > start else -1
+    centres = [start + sign * (k + 0.5) * step for k in range(n_points)]
+    gated = mode == "gated"
 
     before = {
         "velocity": motor.velocity.get(),
@@ -128,6 +139,13 @@ def check_flyscan(
     print(f"axis        : {motor.name} ({_pv(motor)})  now at {here:.5g}")
     print(f"scan        : {start:.5g} -> {end:.5g}  (span {span:.5g})")
     print(f"points      : {n_points} requested, t_count {t_count:g} s, step {step:.4g}")
+    if gated:
+        print(
+            f"mode        : gated, margin {gate_margin:g}: exactly {n_points} points,"
+            f" one per cell, centres {centres[0]:.5g} ... {centres[-1]:.5g}"
+        )
+    else:
+        print("mode        : free: back-to-back counts, points inside the span kept")
     print(f"scaler      : {sc.name} ({_pv(sc)}), triggered every point")
     print(f"diode       : {diode_sig.name} ({_pv(diode_sig)})")
     same = getattr(ic_sig, "root", None) is sc
@@ -156,6 +174,8 @@ def check_flyscan(
     plan_logger.addHandler(handler)
     plan_logger.setLevel(logging.INFO)
     t0 = time.monotonic()
+    error = None
+    d, i, p = [], [], []
     try:
         d, i, p = run_diode_flyscan(
             RE,
@@ -167,8 +187,12 @@ def check_flyscan(
             diode=diode_sig,
             ion_chamber=ic_sig,
             overhead=overhead,
+            mode=mode,
+            gate_margin=gate_margin,
             return_to_start=return_to_start,
         )
+    except Exception as exc:  # report it with everything else, then return
+        error = exc
     finally:
         elapsed = time.monotonic() - t0
         plan_logger.removeHandler(handler)
@@ -178,17 +202,27 @@ def check_flyscan(
         r.args[0] for r in handler.records if "measured overhead" in r.getMessage()
     ]
     ov = measured[0] if measured else overhead
+    late = sorted(
+        {r.args[0] for r in handler.records if "started late" in r.getMessage()}
+    )
+    if error is not None:
+        print(f"!! scan raised {type(error).__name__}: {error}")
 
     # --- table of points -------------------------------------------------------
     ratio = [di / ii if ii else math.nan for di, ii in zip(d, i, strict=True)]
     steps = [b - a for a, b in zip(p, p[1:], strict=False)]
+    # off-grid: distance from the cell centre, % of a step (+ = later in the scan)
+    dev = [100 * sign * (pk - c) / step for pk, c in zip(p, centres, strict=False)]
     print(
         f"{'#':>3} {'position':>12} {'step':>10} {'diode':>10} {'ion ch':>10}"
-        f" {'diode/IC':>11}"
+        f" {'diode/IC':>11}" + (f" {'off-grid':>9}" if gated else "")
     )
     for k, (pk, dk, ik, rk) in enumerate(zip(p, d, i, ratio, strict=True)):
         st = f"{steps[k - 1]:10.5f}" if k else " " * 10
-        print(f"{k:3d} {pk:12.5f} {st} {dk:10.1f} {ik:10.1f} {rk:11.5g}")
+        row = f"{k:3d} {pk:12.5f} {st} {dk:10.1f} {ik:10.1f} {rk:11.5g}"
+        if gated and k < len(dev):
+            row += f" {dev[k]:+8.1f}%" + (" late" if k in late else "")
+        print(row)
     print("-" * 72)
 
     # --- checks ----------------------------------------------------------------
@@ -198,10 +232,12 @@ def check_flyscan(
         checks.append((status, text))
 
     n = len(p)
+    if error is not None:
+        add("FAIL", f"scan raised {type(error).__name__}: {error}")
     if n == n_points:
         add("PASS", f"point count: {n} of {n_points} requested")
     elif n == 0:
-        add("FAIL", "point count: no point fell inside the span")
+        add("FAIL", "point count: no points recorded")
     else:
         add("FAIL", f"point count: {n} recorded, {n_points} requested")
     if not (len(d) == len(i) == len(p)):
@@ -214,11 +250,26 @@ def check_flyscan(
             f"overhead {ov:.3f} s per point ({'measured' if measured else 'given'})"
             f"; cycle {cyc:.3f} s, {100 * ov / cyc:.0f}% dead time",
         )
-    expected = n_points * (t_count + (ov or 0))
+    expected = n_points * (t_count + (ov or 0)) * ((1 + gate_margin) if gated else 1)
     add("INFO", f"scan took {elapsed:.1f} s in total (fly itself ~{expected:.1f} s)")
+    if gated and ov is not None:
+        cover = 100 * t_count / ((t_count + ov) * (1 + gate_margin))
+        add(
+            "INFO",
+            f"each count covers ~{cover:.0f}% of its cell (rest: wait + overhead)",
+        )
+
+    if gated and n:
+        worst = max(abs(x) for x in dev)
+        txt = f"grid: max {worst:.1f}% of a step from the cell centre"
+        if late:
+            add("WARN", txt + f"; {len(late)} late point(s): {late} (slow cycle)")
+        elif worst > 10:
+            add("WARN", txt + " -> off-grid without a late warning (check timing)")
+        else:
+            add("PASS", txt + ", no late points")
 
     if n >= 2:
-        sign = 1 if end > start else -1
         lo, hi = min(start, end), max(start, end)
         if all(sign * s > 0 for s in steps):
             add("PASS", "positions move steadily in the scan direction")
@@ -226,6 +277,8 @@ def check_flyscan(
             add("FAIL", "positions are not monotonic (backlash, stall, or reversal)")
         if all(lo <= x <= hi for x in p):
             add("PASS", "all positions inside [start, end]")
+        elif gated:
+            add("WARN", "some positions are outside [start, end] (late points)")
         else:
             add("FAIL", "some positions are outside [start, end]")
 
@@ -340,6 +393,8 @@ def check_flyscan(
         plt.show()
 
     return {
+        "late": late,
+        "error": error,
         "diode": d,
         "ic": i,
         "pos": p,
@@ -359,6 +414,8 @@ def main(argv=None):
     ap.add_argument("--start", type=float)
     ap.add_argument("--end", type=float)
     ap.add_argument("--overhead", type=float, help="skip the measurement")
+    ap.add_argument("--mode", choices=("gated", "free"), default="gated")
+    ap.add_argument("--margin", type=float, default=0.2, help="gate margin")
     ap.add_argument("--stay", action="store_true", help="leave axis at run-out")
     ap.add_argument("--plot", action="store_true")
     a = ap.parse_args(argv)
@@ -374,6 +431,8 @@ def main(argv=None):
         n_points=a.points,
         t_count=a.t_count,
         overhead=a.overhead,
+        mode=a.mode,
+        gate_margin=a.margin,
         return_to_start=not a.stay,
         plot=a.plot,
     )

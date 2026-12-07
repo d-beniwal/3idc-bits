@@ -17,7 +17,12 @@ another scaler, so it is read as-is at each point, never triggered (other users 
 3-ID-A scaler are left alone); pass an ``ion_chamber`` channel of the triggered scaler
 to get both from the same count instead.  The point's position is the mean of the
 axis readback just before and just after the count, i.e. the middle of the count.
-Points outside every axis' ``[start, end]`` (run-up / run-out) are dropped.
+
+Two modes.  ``mode="gated"`` (default) returns exactly ``n_points`` points: the span is
+cut into ``n_points`` equal cells and count ``k`` starts when the first axis crosses
+the gate that centres it in cell ``k``; a point that cannot start on time (a slow
+cycle) is taken late and logged.  ``mode="free"`` counts back-to-back and keeps the
+points that land inside every axis' ``[start, end]``, so their number varies.
 
 No Bluesky *run* is opened (no ``open_run``), so the RunEngine emits no documents:
 nothing reaches Tiled/databroker, the NeXus writer or any other subscriber, and no
@@ -64,9 +69,10 @@ __all__ = ["FlyAxis", "diode_fly", "run_diode_flyscan"]
 # An axis is an EpicsMotor or anything shaped like one: settable, with
 # ``user_readback``, ``velocity`` and ``acceleration`` (seconds to reach ``velocity``)
 # signals, and optionally ``limits``.  All axes of one fly cross their own start -> end
-# span in the same time, ``n_points * (t_count + overhead)``, so a 2-axis fly is a
-# straight diagonal.  ``overhead`` is the per-point time spent outside the count
-# (trigger round trip, readbacks); the plan measures it unless it is given.
+# span in the same time, ``n_points * (t_count + overhead)`` (times ``1 + gate_margin``
+# in gated mode), so a 2-axis fly is a straight diagonal.  ``overhead`` is the
+# per-point time spent outside the count (trigger round trip, readbacks); the plan
+# measures it unless it is given.
 # The helpers below are pure arithmetic on values the plan has already read; they never
 # touch hardware.
 
@@ -144,7 +150,9 @@ class AxisGeometry:
         return abs(self.p_final - self.p_initial) / self.velocity + 2 * self.accl
 
 
-def _compute_axis_geometry(axis, duration, accl, taxi_allowance=0.0, backlash=0.0):
+def _compute_axis_geometry(
+    axis, duration, accl, taxi_allowance=0.0, backlash=0.0, extra_runout=0.0
+):
     """Velocity and run-up/run-out positions for ``axis`` to cross start->end in
     ``duration``.
 
@@ -157,6 +165,7 @@ def _compute_axis_geometry(axis, duration, accl, taxi_allowance=0.0, backlash=0.
     direction, the record stops ``|BDST|`` short of the target and covers the rest
     in a separate move at the backlash speed (``BVEL``, usually far faster), so the
     run-out is extended by ``|BDST|`` to keep that slow-down and jump past ``end``.
+    ``extra_runout`` is added to the run-out only (room for late gated points).
     """
     if duration <= 0:
         raise ValueError(f"duration={duration:g} must be positive")
@@ -177,7 +186,7 @@ def _compute_axis_geometry(axis, duration, accl, taxi_allowance=0.0, backlash=0.
         velocity=velocity,
         accl=float(accl),
         p_initial=axis.start - direction * margin,
-        p_final=axis.end + direction * (margin + extra),
+        p_final=axis.end + direction * (margin + extra + extra_runout),
         backlash=float(backlash),
     )
 
@@ -258,6 +267,8 @@ def diode_fly(
     return_to_start: bool = False,
     overhead: Optional[float] = None,
     overhead_trials: int = 3,
+    mode: str = "gated",
+    gate_margin: float = 0.2,
 ):
     """Fly ``axes`` while counting the diode on ``scaler``, reading the ion chamber.
 
@@ -265,11 +276,11 @@ def diode_fly(
     ----------
     axes : sequence of FlyAxis
         Axes to fly together (at least one).  Each crosses ``start -> end`` in
-        ``n_points * (t_count + overhead)``.
+        ``n_points * (t_count + overhead) * (1 + gate_margin)`` (gated) or
+        ``n_points * (t_count + overhead)`` (free).
     n_points : int
-        Number of points wanted inside the span.  The scan velocity accounts for the
-        per-point ``overhead``, so about this many land inside ``[start, end]``
-        (typically +-1; more variation if the overhead fluctuates during the fly).
+        Number of points.  Gated mode returns exactly this many (or raises); free
+        mode returns about this many (+-1; more if the overhead fluctuates).
     t_count : float [s]
         Counting time per point (the scaler preset time).
     taxi_allowance : float
@@ -303,6 +314,21 @@ def diode_fly(
         uncompensated velocity (fewer than ``n_points`` points).
     overhead_trials : int
         Number of timed cycles for the measurement (default 3).
+    mode : {"gated", "free"}
+        ``"gated"`` (default): the span is cut into ``n_points`` equal cells (step
+        ``span / n_points`` along the first axis) and count ``k`` is started when the
+        first axis' readback crosses the gate that puts the count's middle at the
+        centre of cell ``k``.  The plan polls the readback between counts.  If a
+        cycle ran long and the axis is already past the next gate, that point is
+        taken at once (late) and a warning logged; the run-out has room for two late
+        cycles.  If the axes reach the end of their travel before all points are
+        taken, RuntimeError is raised: never fewer points silently.
+        ``"free"``: count back-to-back, keep points inside ``[start, end]``.
+    gate_margin : float
+        Gated mode only.  Velocity is ``step / ((t_count + overhead) * (1 +
+        gate_margin))``, so each cycle fits between gates with this spare fraction
+        (default 0.2: counts cover ~83% of each cell, the scan is 20% slower than
+        free mode).  Smaller: more of the span counted, more late points.
 
     Returns
     -------
@@ -324,6 +350,10 @@ def diode_fly(
         raise ValueError(f"overhead={overhead:g} must be non-negative")
     if overhead_trials < 1:
         raise ValueError(f"overhead_trials={overhead_trials} must be >= 1")
+    if mode not in ("gated", "free"):
+        raise ValueError(f"mode={mode!r} must be 'gated' or 'free'")
+    if gate_margin < 0:
+        raise ValueError(f"gate_margin={gate_margin:g} must be non-negative")
     names = [ax.name for ax in axes]
     if len(set(names)) != len(names):
         raise ValueError(f"duplicate axis names: {names}")
@@ -430,10 +460,16 @@ def diode_fly(
                 t_count,
                 overhead_trials,
             )
-        duration = n_points * (t_count + overhead)
+        cycle = t_count + overhead
+        gated = mode == "gated"
+        duration = n_points * cycle * ((1 + gate_margin) if gated else 1)
         geoms = []
         for ax, accl, bdst in zip(axes, accls, backlashes, strict=True):
-            g = _compute_axis_geometry(ax, duration, accl, taxi_allowance, bdst)
+            v = abs(ax.end - ax.start) / duration
+            late_room = 2 * cycle * v if gated else 0.0  # two late cycles of travel
+            g = _compute_axis_geometry(
+                ax, duration, accl, taxi_allowance, bdst, late_room
+            )
             _check_axis_limits(ax, g)
             geoms.append(g)
         timeout = max(g.travel_time for g in geoms) + 30.0
@@ -458,15 +494,72 @@ def diode_fly(
         for ax, g in zip(axes, geoms, strict=True):
             statuses.append((yield from bps.abs_set(ax.device, g.p_final, group="fly")))
         deadline = time.monotonic() + timeout
-        while not all(st.done for st in statuses):
-            if time.monotonic() > deadline:
-                raise TimeoutError(f"axes still moving after {timeout:g} s")
-            pos, d, i = yield from read_point()
-            if all(lo <= p <= hi for p, (lo, hi) in zip(pos, windows, strict=True)):
-                diode_values.append(d)
-                ic_values.append(i)
-                motor_values.append(pos[0] if len(pos) == 1 else tuple(pos))
+        if gated:
+            yield from gated_points(geoms[0], deadline)
+        else:
+            while not all(st.done for st in statuses):
+                if time.monotonic() > deadline:
+                    raise TimeoutError(f"axes still moving after {timeout:g} s")
+                pos, d, i = yield from read_point()
+                if all(lo <= p <= hi for p, (lo, hi) in zip(pos, windows, strict=True)):
+                    record(pos, d, i)
         yield from bps.wait("fly")  # raises if a move failed
+
+    def record(pos, d, i):
+        diode_values.append(d)
+        ic_values.append(i)
+        motor_values.append(pos[0] if len(pos) == 1 else tuple(pos))
+
+    def gated_points(g, deadline):
+        # Gates on the first axis: count k starts at gate_k so its middle lands on
+        # the centre of cell k.  The recorded position spans the readbacks around
+        # the trigger (count + its round trip), so centre on t_count + overhead.
+        lead = g.direction
+        step = abs(g.end - g.start) / n_points
+        half_window = 0.5 * g.velocity * (t_count + overhead)
+        readback = axes[0].device.user_readback
+        late = []
+        for k in range(n_points):
+            gate = g.start + lead * ((k + 0.5) * step - half_window)
+            waited = False
+            while True:
+                r = yield from bps.rd(readback)
+                ahead = lead * (gate - r)  # distance still to go to the gate
+                if ahead <= 0:
+                    break
+                if all(st.done for st in statuses):
+                    raise RuntimeError(
+                        f"diode_fly: only {k} of {n_points} points before the axes"
+                        " reached the end of their travel"
+                    )
+                if time.monotonic() > deadline:
+                    raise TimeoutError(f"diode_fly: gate {k} not reached in time")
+                waited = True
+                eta = ahead / g.velocity
+                if eta > 0.02:  # far away: don't hammer the IOC with reads
+                    yield from bps.sleep(min(0.5 * eta, 0.05))
+            if not waited and k:
+                late.append(k)
+                logger.warning(
+                    "diode_fly: point %d started late, %.3g past its gate (%.0f%% of"
+                    " a step)",
+                    k,
+                    -ahead,
+                    100 * -ahead / step,
+                )
+            if all(st.done for st in statuses):
+                raise RuntimeError(
+                    f"diode_fly: only {k} of {n_points} points before the axes"
+                    " reached the end of their travel"
+                )
+            record(*(yield from read_point()))
+        logger.info(
+            "diode_fly: gated: %d point(s), %d late, velocity %.4g, step %.4g",
+            n_points,
+            len(late),
+            g.velocity,
+            step,
+        )
 
     def cleanup():
         # statuses may be shorter than axes (a failure before every axis was launched)
@@ -485,9 +578,12 @@ def diode_fly(
 
     yield from bpp.finalize_wrapper(fly(), cleanup())
 
-    if not diode_values:
-        logger.warning("diode_fly: no point fell inside the span; nothing recorded")
-    logger.info("diode_fly: kept %d point(s) (%d nominal)", len(diode_values), n_points)
+    if mode == "free":
+        if not diode_values:
+            logger.warning("diode_fly: no point fell inside the span; nothing recorded")
+        logger.info(
+            "diode_fly: kept %d point(s) (%d nominal)", len(diode_values), n_points
+        )
     return diode_values, ic_values, motor_values
 
 
