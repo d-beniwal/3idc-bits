@@ -349,9 +349,9 @@ def diode_fly(
         first axis' readback crosses the gate that puts the count's middle at the
         centre of cell ``k``.  The plan polls the readback between counts.  If a
         cycle ran long and the axis is already past the next gate, that point is
-        taken at once (late) and a warning logged; the run-out has room for two late
-        cycles.  If the axes reach the end of their travel before all points are
-        taken, RuntimeError is raised: never fewer points silently.
+        taken at once (late) and named in the summary line; the run-out has room
+        for two late cycles.  If the axes reach the end of their travel before
+        all points are taken, RuntimeError is raised: never fewer points silently.
         ``"free"``: count back-to-back, keep points inside ``[start, end]``.
     gate_margin : float
         Gated mode only.  Velocity is ``step / ((t_count + overhead) * (1 +
@@ -362,6 +362,14 @@ def diode_fly(
     Returns
     -------
     ``(diode_values, ic_values, motor_values)`` -- see the module docstring.
+
+    Output
+    ------
+    One log line per scan: INFO ``diode_fly: 21 of 21 point(s) in 23.4 s (gated,
+    overhead 0.006 s)``, or a WARNING when points started late (with their indices)
+    or nothing was recorded.  A BDST that cannot be read is also a warning.  The
+    details (measured overhead, backlash, each late point, velocity) are DEBUG:
+    ``logging.getLogger("id3c.user.autofocus.flyscan_diode").setLevel("DEBUG")``.
     """
     axes = list(axes)
     if not axes:
@@ -408,7 +416,7 @@ def diode_fly(
             )
         backlashes.append(bdst)
         if bdst:
-            logger.info(
+            logger.debug(
                 "diode_fly: %s backlash %g in user units: %s",
                 ax.name,
                 bdst,
@@ -435,7 +443,7 @@ def diode_fly(
             f"diode {diode_sig.name!r} is not a channel of scaler {scaler.name!r}"
         )
     if getattr(ic_sig, "root", None) is not scaler:
-        logger.info(
+        logger.debug(
             "diode_fly: ion chamber %s is not on %s; read as-is per point, not counted"
             " with the diode",
             ic_sig.name,
@@ -454,6 +462,8 @@ def diode_fly(
             start_positions.append((yield from bps.rd(ax.device.user_readback)))
 
     diode_values, ic_values, motor_values = [], [], []
+    late = []  # (index, how late as a fraction of a step), for the summary line
+    t_begin = time.monotonic()
     statuses = []  # the axes' fly moves, so cleanup knows which are still running
 
     def read_point():
@@ -483,7 +493,7 @@ def diode_fly(
         yield from bps.mv(scaler.count_mode, "OneShot", scaler.preset_time, t_count)
         if overhead is None:
             overhead = yield from measure_overhead()
-            logger.info(
+            logger.debug(
                 "diode_fly: measured overhead %.3f s per point (t_count %g s,"
                 " %d trial(s))",
                 overhead,
@@ -548,7 +558,6 @@ def diode_fly(
         step = abs(g.end - g.start) / n_points
         half_window = 0.5 * g.velocity * (t_count + overhead)
         readback = axes[0].device.user_readback
-        late = []
         for k in range(n_points):
             gate = g.start + lead * ((k + 0.5) * step - half_window)
             waited = False
@@ -569,8 +578,8 @@ def diode_fly(
                 if eta > 0.02:  # far away: don't hammer the IOC with reads
                     yield from bps.sleep(min(0.5 * eta, 0.05))
             if not waited and k:
-                late.append(k)
-                logger.warning(
+                late.append((k, -ahead / step))
+                logger.debug(
                     "diode_fly: point %d started late, %.3g past its gate (%.0f%% of"
                     " a step)",
                     k,
@@ -583,13 +592,7 @@ def diode_fly(
                     " reached the end of their travel"
                 )
             record(*(yield from read_point()))
-        logger.info(
-            "diode_fly: gated: %d point(s), %d late, velocity %.4g, step %.4g",
-            n_points,
-            len(late),
-            g.velocity,
-            step,
-        )
+        logger.debug("diode_fly: gated: velocity %.4g, step %.4g", g.velocity, step)
 
     def cleanup():
         # statuses may be shorter than axes (a failure before every axis was launched)
@@ -608,11 +611,29 @@ def diode_fly(
 
     yield from bpp.finalize_wrapper(fly(), cleanup())
 
-    if mode == "free":
-        if not diode_values:
-            logger.warning("diode_fly: no point fell inside the span; nothing recorded")
+    # One line per scan; a warning only when something needs a look.
+    elapsed = time.monotonic() - t_begin
+    if mode == "free" and not diode_values:
+        logger.warning("diode_fly: no point fell inside the span; nothing recorded")
+    elif late:
+        worst = max(f for _, f in late)
+        logger.warning(
+            "diode_fly: %d point(s) in %.1f s, %d started late (point(s) %s; worst"
+            " %.0f%% of a step)",
+            len(diode_values),
+            elapsed,
+            len(late),
+            ", ".join(str(k) for k, _ in late),
+            100 * worst,
+        )
+    else:
         logger.info(
-            "diode_fly: kept %d point(s) (%d nominal)", len(diode_values), n_points
+            "diode_fly: %d of %d point(s) in %.1f s (%s, overhead %.3f s)",
+            len(diode_values),
+            n_points,
+            elapsed,
+            mode,
+            overhead,
         )
     return diode_values, ic_values, motor_values
 

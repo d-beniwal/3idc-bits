@@ -170,9 +170,11 @@ def check_flyscan(
 
     handler = _PlanLog()
     plan_logger = logging.getLogger(_PLAN_LOGGER)
-    old_level = plan_logger.level
+    old_level, old_propagate = plan_logger.level, plan_logger.propagate
     plan_logger.addHandler(handler)
-    plan_logger.setLevel(logging.INFO)
+    # Collect the plan's DEBUG details here (reported below), not on the console.
+    plan_logger.setLevel(logging.DEBUG)
+    plan_logger.propagate = False
     t0 = time.monotonic()
     error = None
     d, i, p = [], [], []
@@ -197,6 +199,7 @@ def check_flyscan(
         elapsed = time.monotonic() - t0
         plan_logger.removeHandler(handler)
         plan_logger.setLevel(old_level)
+        plan_logger.propagate = old_propagate
 
     measured = [
         r.args[0] for r in handler.records if "measured overhead" in r.getMessage()

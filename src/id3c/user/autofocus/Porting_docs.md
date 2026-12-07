@@ -141,7 +141,7 @@ How it works:
 2. The scaler goes to `OneShot` with `preset_time = t_count`. Unless `overhead=` is given, it
    **measures the per-point overhead**: one untimed warm-up point, then `overhead_trials`
    (default 3) timed point cycles with the axes parked (same reads and trigger as the fly);
-   `overhead = mean cycle - t_count`, logged as `diode_fly: measured overhead ...`.
+   `overhead = mean cycle - t_count`, logged at DEBUG as `diode_fly: measured overhead ...`.
 3. It computes the scan velocity, `step / ((t_count + overhead) * (1 + gate_margin))` with
    `step = |end - start| / n_points` (gated, the default; free mode drops the margin), and the
    run-up/run-out positions (gated mode adds two cycles of run-out for late points), and checks soft limits and the velocity ceiling (where the PV
@@ -150,7 +150,7 @@ How it works:
 4. **Gated (default):** the span is cut into `n_points` cells; for point `k` the plan polls
    the first axis' readback until it crosses the gate that centres the count in cell `k`,
    then takes the point. If a cycle ran long and the axis is already past the gate, the
-   point is taken at once and logged `point k started late ...`; the 20% margin lets the
+   point is taken at once and named in the scan's summary WARNING; the 20% margin lets the
    next points catch up. Exactly `n_points` points come back, or RuntimeError if the axes
    reach the end of their travel first. **Free (`mode="free"`):** back-to-back counts.
    Taking a point: read position, trigger the scaler (the
@@ -297,6 +297,11 @@ if acquisition and restoration both fail, an `ExceptionGroup` preserves both err
 Requires the existing `pvapy` installation and the configured ADCore 3.4 queue,
 identity and TIFF command/status PVs. Regression tests are in
 `src/id3c/tests/test_microscope_acquire.py` (also collected from `opt/tests`).
+**Output while running:** one log line per scan, INFO `diode_fly: 21 of 21 point(s) in
+23.4 s (gated, overhead 0.006 s)`, or one WARNING naming the late points. An unreadable
+BDST is also a warning. Everything else (measured overhead, backlash, each late point,
+velocity) is DEBUG: `logging.getLogger("id3c.user.autofocus.flyscan_diode").setLevel("DEBUG")`.
+
 Beamline verification is still required; tests never connect to beamline PVs.
 
 ## 5. Checklist for the first beamline run
@@ -304,7 +309,7 @@ Beamline verification is still required; tests never connect to beamline PVs.
 Both plans are unverified on hardware. Things to confirm:
 
 - `ScalerCH` one-shot `trigger()` (ophyd puts `.CNT=1`, done when the count ends; needs
-  `count_mode = OneShot`, which the plan sets), and the measured per-point overhead (log line;
+  `count_mode = OneShot`, which the plan sets), and the measured per-point overhead (DEBUG log line;
   first real run, 2026-12-07, implied ~0.3 s at `t_count=0.5`: 13 of 21 points kept, before
   compensation) is stable from scan to scan.
 - The diode is on `3ids:scaler1.S3` and the flux on `3ida:scaler1.S2` (check `.NM3` / `.NM2`
