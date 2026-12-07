@@ -135,8 +135,19 @@ def check_flyscan(
     print(f"ion chamber : {ic_sig.name} ({_pv(ic_sig)}), {how}")
     print(f"velocity    : {before['velocity']:g} before the scan")
     bsig = _backlash_signal(motor)
-    bdst = _get(bsig) if bsig is not None else "unknown (not an EPICS motor)"
-    print(f"backlash    : BDST {bdst} (run-out extended / overshoot allowed for)")
+    if bsig is None:
+        print("backlash    : BDST unknown (not an EPICS motor), assumed 0")
+    else:
+        bdst = _get(bsig)
+        dsig = getattr(motor, "user_offset_dir", None)
+        dirv = _get(dsig) if dsig is not None else "Pos"
+        neg = dirv in (1, "Neg")
+        txt = f"BDST {bdst} (dial), DIR {dirv}"
+        if isinstance(bdst, (int, float)) and bdst:
+            user = -bdst if neg else bdst
+            sense = "same as" if (end - start) * user > 0 else "against"
+            txt += f" -> {user:+g} in user units, final approach {sense} the scan"
+        print(f"backlash    : {txt}")
     print("-" * 72)
 
     handler = _PlanLog()

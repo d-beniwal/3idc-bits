@@ -78,8 +78,10 @@ class FlyAxis:
     ``device`` is an ``EpicsMotor`` or its registry name (e.g.
     ``"sample_stage.xprime"``).  ``end < start`` flies in the negative direction.
     ``name`` defaults to ``device.name`` and must be unique among the axes of one fly.
-    ``backlash`` is the motor record's backlash distance (``BDST``, signed); default
-    None reads it from the motor (``<record>.BDST``), so set it only to override.
+    ``backlash`` is the backlash distance in *user* coordinates: its sign is the
+    direction of the motor's final approach in user units.  Default None reads it
+    from the motor record (``BDST``, whose sign is in dial coordinates, flipped when
+    ``DIR`` is ``Neg``), so set it only to override.
     """
 
     device: Any
@@ -113,7 +115,7 @@ class AxisGeometry:
     accl: float  # seconds to reach velocity
     p_initial: float  # run-up position, before ``start``
     p_final: float  # run-out position, after ``end`` (the fly move's target)
-    backlash: float = 0.0  # motor record BDST (signed), already allowed for
+    backlash: float = 0.0  # signed, user coordinates (BDST with DIR applied)
 
     @property
     def extremes(self):
@@ -150,7 +152,8 @@ def _compute_axis_geometry(axis, duration, accl, taxi_allowance=0.0, backlash=0.
     accl`` of distance; the axis is parked that far (plus ``taxi_allowance``) before
     ``start`` and runs out the same distance beyond ``end``.
 
-    ``backlash`` is the motor record's ``BDST``.  When the scan runs in the backlash
+    ``backlash`` is the user-coordinate backlash (``BDST``, sign flipped when the
+    record's ``DIR`` is ``Neg``).  When the scan runs in the backlash
     direction, the record stops ``|BDST|`` short of the target and covers the rest
     in a separate move at the backlash speed (``BVEL``, usually far faster), so the
     run-out is extended by ``|BDST|`` to keep that slow-down and jump past ``end``.
@@ -195,6 +198,22 @@ def _backlash_signal(device):
     from ophyd import EpicsSignalRO
 
     return EpicsSignalRO(pvname[: -len(".RBV")] + ".BDST", name=f"{device.name}_bdst")
+
+
+def _user_backlash(device, bdst):
+    """Convert the record's ``BDST`` (dial sign) to user coordinates.
+
+    The motor record approaches every target from the dial direction given by the
+    sign of ``BDST``; with ``DIR = Neg`` (user = -dial) that is the opposite user
+    direction.  Seen on 3idxps1:m4 (``BDST = -0.1``): user-positive moves stopped
+    0.1 short and finished at ``BVEL``.  A device without ``user_offset_dir`` is
+    taken as ``DIR = Pos``.
+    """
+    dir_sig = getattr(device, "user_offset_dir", None)
+    if dir_sig is None or not bdst:
+        return bdst
+    direction = yield from bps.rd(dir_sig)
+    return -bdst if direction in (1, "Neg") else bdst
 
 
 def _check_axis_limits(axis, geom):
@@ -318,7 +337,8 @@ def diode_fly(
         if ax.backlash is not None:
             bdst = float(ax.backlash)
         elif (sig := _backlash_signal(ax.device)) is not None:
-            bdst = float((yield from bps.rd(sig)))
+            raw = float((yield from bps.rd(sig)))
+            bdst = yield from _user_backlash(ax.device, raw)
         else:
             bdst = 0.0
             logger.warning(
@@ -329,7 +349,7 @@ def diode_fly(
         backlashes.append(bdst)
         if bdst:
             logger.info(
-                "diode_fly: %s BDST %g: %s",
+                "diode_fly: %s backlash %g in user units: %s",
                 ax.name,
                 bdst,
                 "run-out extended past the backlash move"

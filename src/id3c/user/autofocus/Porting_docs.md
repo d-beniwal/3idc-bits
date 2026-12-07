@@ -154,9 +154,12 @@ How it works:
    covers the rest in a separate fast move at `BVEL`. On the first two beamline runs
    (`3idxps1:m4`, `BDST` ~0.1) that leg landed inside the span: the motor jumped over the
    last third, giving 11-13 of 21 points. The plan reads `BDST` (read-only, `<record>.BDST`)
-   and extends the run-out by `|BDST|` when scanning in the backlash direction; scanning
+   and `DIR`: the sign of `BDST` is in dial coordinates, so with `DIR = Neg` it is flipped
+   (3idxps1:m4 has `BDST = -0.1`, yet stops short on user-positive moves). It then extends
+   the run-out by `|BDST|` when scanning in the backlash direction; scanning
    against it, the motor overshoots the run-out at scan speed and comes back, so only the
-   limit check includes it. Override per axis with `FlyAxis(..., backlash=...)`.
+   limit check includes it. Override per axis with `FlyAxis(..., backlash=...)` (user
+   coordinates). Cost: the motor travels `|BDST|` more at scan speed (~7 s at 0.014/s).
 5. Points whose position is outside `[start, end]` (run-up/run-out) are dropped. Settings are
    restored at the end, also after an abort.
 
