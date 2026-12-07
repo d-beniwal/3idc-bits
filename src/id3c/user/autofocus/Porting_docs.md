@@ -130,24 +130,32 @@ and returns three equal-length lists (entry `i` is the same point):
 
 How it works:
 
-1. Before anything moves it reads each axis' acceleration time, computes the scan velocity
-   `|end - start| / (n_points * t_count)` and the run-up/run-out positions, and checks soft
-   limits (and the velocity ceiling where the PV exposes one). It saves the motor velocity
-   and the scaler's preset time and count mode.
-2. The axes taxi to the run-up position, the scan velocity is set, the scaler goes to
-   `OneShot` with `preset_time = t_count`, and the axes start toward the run-out position.
-3. While they move, it repeats one point at a time: read position, trigger the scaler (the
+1. Before anything is touched it reads each axis' acceleration time and rejects ranges that
+   are outside the soft limits whatever the speed. It saves the motor velocity and the
+   scaler's preset time and count mode.
+2. The scaler goes to `OneShot` with `preset_time = t_count`. Unless `overhead=` is given, it
+   **measures the per-point overhead**: one untimed warm-up point, then `overhead_trials`
+   (default 3) timed point cycles with the axes parked (same reads and trigger as the fly);
+   `overhead = mean cycle - t_count`, logged as `diode_fly: measured overhead ...`.
+3. It computes the scan velocity `|end - start| / (n_points * (t_count + overhead))` and the
+   run-up/run-out positions, and checks soft limits and the velocity ceiling (where the PV
+   exposes one). The axes taxi to the run-up position, the scan velocity is set, and the
+   axes start toward the run-out position.
+4. While they move, it repeats one point at a time: read position, trigger the scaler (the
    call returns when the count ends, `t_count` s later), read position, then read the diode
    and ion-chamber channels. The point's position is the mean of the two readbacks.
-4. Points whose position is outside `[start, end]` (run-up/run-out) are dropped. Settings are
+5. Points whose position is outside `[start, end]` (run-up/run-out) are dropped. Settings are
    restored at the end, also after an abort.
 
 **Limitation: each point integrates only its own `t_count` window, not the whole step.** The
 scaler sums the diode and ion chamber over exactly the same window, so their ratio is
 consistent. But between two counts there is dead time (trigger round trip, readbacks) during
 which the motor keeps moving and nothing is counted. Point spacing is
-`velocity * (t_count + overhead)`, each point covers only `velocity * t_count` of it, and
-you get slightly **fewer than `n_points`** points. Keep `velocity * t_count` small compared
+`velocity * (t_count + overhead)` and each point covers only `velocity * t_count` of it.
+Because the velocity includes the measured overhead, about `n_points` points (typically +-1)
+land evenly across the whole span. If the overhead fluctuates during the fly (a slow CA read),
+spacing becomes uneven there and the count drifts; callers should size arrays from the
+returned lists, never from `n_points`. Keep `velocity * t_count` small compared
 with the feature you want to resolve. A gap-free scan would need the scaler to count
 continuously and take step values as differences of cumulative counts; that is not
 implemented.
@@ -171,11 +179,13 @@ diode, ic, pos = run_diode_flyscan(
 |---|---|
 | `RE` | The RunEngine that executes the plan (the startup's). |
 | `axes` | List of `FlyAxis(motor, start, end)`. `motor` is a registry name (e.g. `"sample_stage.xprime"`) or an `EpicsMotor`. `end < start` flies backwards. Several axes fly together on a straight diagonal, each crossing its span in the same time. |
-| `n_points` | Nominal number of points across the span. With `t_count` it sets the speed: the span is crossed in `n_points * t_count` (here 5 s, so 1.0 / 5 s = 0.2 units/s). |
+| `n_points` | Number of points wanted across the span. With `t_count` and the overhead it sets the speed: the span is crossed in `n_points * (t_count + overhead)` (here, with 0.03 s overhead, 6.5 s, so 1.0 / 6.5 s = 0.15 units/s). Use `len()` of the returned lists, not `n_points`. |
 | `t_count` | Counting time of each point in seconds (the scaler preset time). |
 | `taxi_allowance` | Extra run-up/run-out distance (motor units) beyond the distance needed to reach full speed, so the motor is at constant speed on entering the span. Default 0. |
 | `scaler=` | Scaler that counts, registry name or object; default `"scaler_b"`. |
 | `diode=`, `ion_chamber=` | Channels to record, as signals, e.g. `scaler.channels.chan04.s`. They must be channels of the triggered scaler (checked before anything moves). |
+| `overhead=` | Seconds per point outside the count (trigger round trip, reads). Default `None`: measured just before each fly, costing `(overhead_trials + 1) * (t_count + overhead)` s. Give a number (e.g. from an earlier log line) to skip it; `0` = old uncompensated speed (fewer points). |
+| `overhead_trials=` | Timed cycles for the measurement; default 3. |
 | `return_to_start=` | Default `False`: axes stay at their run-out position. If `True`, each flown axis returns to where it was before the fly, also after an abort. |
 
 Any motor with `user_readback`, `velocity` and `acceleration` signals works. Motor velocity,
@@ -262,7 +272,9 @@ Beamline verification is still required; tests never connect to beamline PVs.
 Both plans are unverified on hardware. Things to confirm:
 
 - `ScalerCH` one-shot `trigger()` (ophyd puts `.CNT=1`, done when the count ends; needs
-  `count_mode = OneShot`, which the plan sets), and the real per-count overhead.
+  `count_mode = OneShot`, which the plan sets), and the measured per-point overhead (log line;
+  first real run, 2026-12-07, implied ~0.3 s at `t_count=0.5`: 13 of 21 points kept, before
+  compensation) is stable from scan to scan.
 - `scaler.channels.chan02` / `chan03` are the ion chamber / diode on the scaler you use.
 - `channels.chan<N>.s` reads are fresh (not monitored), and motor backlash (`BDST`) is small
   versus the run-up distance.

@@ -59,7 +59,9 @@ __all__ = ["FlyAxis", "diode_fly", "run_diode_flyscan"]
 # An axis is an EpicsMotor or anything shaped like one: settable, with
 # ``user_readback``, ``velocity`` and ``acceleration`` (seconds to reach ``velocity``)
 # signals, and optionally ``limits``.  All axes of one fly cross their own start -> end
-# span in the same time, ``n_points * t_count``, so a 2-axis fly is a straight diagonal.
+# span in the same time, ``n_points * (t_count + overhead)``, so a 2-axis fly is a
+# straight diagonal.  ``overhead`` is the per-point time spent outside the count
+# (trigger round trip, readbacks); the plan measures it unless it is given.
 # The helpers below are pure arithmetic on values the plan has already read; they never
 # touch hardware.
 
@@ -184,6 +186,8 @@ def diode_fly(
     diode=None,
     ion_chamber=None,
     return_to_start: bool = False,
+    overhead: Optional[float] = None,
+    overhead_trials: int = 3,
 ):
     """Fly ``axes`` while counting the diode and ion chamber on ``scaler``.
 
@@ -191,11 +195,11 @@ def diode_fly(
     ----------
     axes : sequence of FlyAxis
         Axes to fly together (at least one).  Each crosses ``start -> end`` in
-        ``n_points * t_count``.
+        ``n_points * (t_count + overhead)``.
     n_points : int
-        Nominal number of points inside the span.  Every count also costs a little
-        trigger overhead, so slightly fewer points than this land inside
-        ``[start, end]``.
+        Number of points wanted inside the span.  The scan velocity accounts for the
+        per-point ``overhead``, so about this many land inside ``[start, end]``
+        (typically +-1; more variation if the overhead fluctuates during the fly).
     t_count : float [s]
         Counting time per point (the scaler preset time).
     taxi_allowance : float
@@ -214,6 +218,16 @@ def diode_fly(
         If True, afterwards move every flown axis back to where it was before the fly
         (at its normal velocity), also after an abort.  Default False: axes are left at
         their run-out position.  Anything else you moved beforehand is not touched.
+    overhead : float [s], optional
+        Time per point spent outside the count (trigger round trip, position and
+        channel reads), during which the axes keep moving.  Default None: measured
+        just before the fly by timing ``overhead_trials`` real point cycles (same
+        reads and trigger as the fly) with the axes still parked, after one untimed
+        warm-up count.  This costs ``(overhead_trials + 1) * (t_count + overhead)``
+        seconds.  Pass a number to skip the measurement; ``0`` gives the old
+        uncompensated velocity (fewer than ``n_points`` points).
+    overhead_trials : int
+        Number of timed cycles for the measurement (default 3).
 
     Returns
     -------
@@ -231,19 +245,23 @@ def diode_fly(
         raise ValueError(f"n_points={n_points} must be >= 1")
     if t_count <= 0:
         raise ValueError(f"t_count={t_count:g} must be positive")
+    if overhead is not None and overhead < 0:
+        raise ValueError(f"overhead={overhead:g} must be non-negative")
+    if overhead_trials < 1:
+        raise ValueError(f"overhead_trials={overhead_trials} must be >= 1")
     names = [ax.name for ax in axes]
     if len(set(names)) != len(names):
         raise ValueError(f"duplicate axis names: {names}")
 
-    # Plan everything (and fail early) before anything moves.
-    geoms = []
+    # Fail early, before the scaler or any axis is touched, on ranges that are out of
+    # limits whatever the overhead: the best case (infinite duration, zero velocity)
+    # needs only taxi_allowance of run-up.  The full check follows the measurement.
+    accls = []
     for ax in axes:
-        accl = yield from bps.rd(ax.device.acceleration)
-        g = _compute_axis_geometry(ax, n_points * t_count, accl, taxi_allowance)
-        _check_axis_limits(ax, g)
-        geoms.append(g)
-    timeout = max(g.travel_time for g in geoms) + 30.0
-    windows = [g.window for g in geoms]
+        accls.append((yield from bps.rd(ax.device.acceleration)))
+        _check_axis_limits(
+            ax, _compute_axis_geometry(ax, float("inf"), accls[-1], taxi_allowance)
+        )
 
     diode_sig = diode if diode is not None else scaler.channels.chan03.s
     ic_sig = ion_chamber if ion_chamber is not None else scaler.channels.chan02.s
@@ -268,7 +286,8 @@ def diode_fly(
     diode_values, ic_values, motor_values = [], [], []
     statuses = []  # the axes' fly moves, so cleanup knows which are still running
 
-    def count_one_point():
+    def read_point():
+        # One point; the overhead measurement times exactly this cycle.
         before = []
         for ax in axes:
             before.append((yield from bps.rd(ax.device.user_readback)))
@@ -277,12 +296,39 @@ def diode_fly(
         for ax in axes:
             after.append((yield from bps.rd(ax.device.user_readback)))
         pos = [0.5 * (b + a) for b, a in zip(before, after, strict=True)]
-        if all(lo <= p <= hi for p, (lo, hi) in zip(pos, windows, strict=True)):
-            diode_values.append(float((yield from bps.rd(diode_sig))))
-            ic_values.append(float((yield from bps.rd(ic_sig))))
-            motor_values.append(pos[0] if len(pos) == 1 else tuple(pos))
+        d = float((yield from bps.rd(diode_sig)))
+        i = float((yield from bps.rd(ic_sig)))
+        return pos, d, i
+
+    def measure_overhead():
+        yield from read_point()  # warm-up: first count after new settings may lag
+        t0 = time.monotonic()
+        for _ in range(overhead_trials):
+            yield from read_point()
+        cycle = (time.monotonic() - t0) / overhead_trials
+        return max(cycle - t_count, 0.0)
 
     def fly():
+        nonlocal overhead
+        yield from bps.mv(scaler.count_mode, "OneShot", scaler.preset_time, t_count)
+        if overhead is None:
+            overhead = yield from measure_overhead()
+            logger.info(
+                "diode_fly: measured overhead %.3f s per point (t_count %g s,"
+                " %d trial(s))",
+                overhead,
+                t_count,
+                overhead_trials,
+            )
+        duration = n_points * (t_count + overhead)
+        geoms = []
+        for ax, accl in zip(axes, accls, strict=True):
+            g = _compute_axis_geometry(ax, duration, accl, taxi_allowance)
+            _check_axis_limits(ax, g)
+            geoms.append(g)
+        timeout = max(g.travel_time for g in geoms) + 30.0
+        windows = [g.window for g in geoms]
+
         # Taxi to the run-up positions at the normal speed, then set the scan speed.
         yield from bps.mv(
             *[
@@ -296,11 +342,7 @@ def diode_fly(
                 x
                 for ax, g in zip(axes, geoms, strict=True)
                 for x in (ax.device.velocity, g.velocity)
-            ],
-            scaler.count_mode,
-            "OneShot",
-            scaler.preset_time,
-            t_count,
+            ]
         )
         # Start all axes toward their run-out positions, then count until they arrive.
         for ax, g in zip(axes, geoms, strict=True):
@@ -309,7 +351,11 @@ def diode_fly(
         while not all(st.done for st in statuses):
             if time.monotonic() > deadline:
                 raise TimeoutError(f"axes still moving after {timeout:g} s")
-            yield from count_one_point()
+            pos, d, i = yield from read_point()
+            if all(lo <= p <= hi for p, (lo, hi) in zip(pos, windows, strict=True)):
+                diode_values.append(d)
+                ic_values.append(i)
+                motor_values.append(pos[0] if len(pos) == 1 else tuple(pos))
         yield from bps.wait("fly")  # raises if a move failed
 
     def cleanup():
